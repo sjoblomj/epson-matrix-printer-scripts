@@ -1,7 +1,22 @@
 #!/bin/bash
 
 # Get the weather report, and turn it into a 2x2 grid report rather than a 1x4 grid report.
-curl -s wttr.in/Varberg\?TM | awk '
+# An optional location can be given as the first argument; when empty, wttr.in auto-detects it.
+# An optional 2-letter language code (e.g. sv, en) can be given as the second argument.
+location="${1:-}"
+lang="${2:-}"
+opts="TM"
+[[ -n "$lang" ]] && opts="${opts}&lang=${lang}"
+curl -s "wttr.in/${location}?${opts}" | awk '
+function lindent(s, w, ind,   eff, r) {
+  # Indent by "ind" spaces, but relax (shrink) the indent when the word would
+  # otherwise overflow the cell; pad the right side to keep the grid aligned.
+  eff = ind;
+  if (eff + length(s) > w) eff = (length(s) >= w) ? 0 : w - length(s);
+  r = w - eff - length(s);
+  if (r < 0) r = 0;
+  return sprintf("%*s%s%*s", eff, "", s, r, "");
+}
 BEGIN{
   FS = "│";
   date = "";
@@ -16,7 +31,7 @@ BEGIN{
   if ($0 ~ /^[ ┌─┐├─┼┤]+$/) {
     next;
   }
-  pos = match($0, /^[┌─┬┤ ]+([A-Za-z]{3} [0-9]{2} [a-zA-Z]{3})[ ├─┬┐]+$/, arr);
+  pos = match($0, /^[┌─┬┤ ]+([^ ┤├]+ [0-9]{2} [^ ┤├]+)[ ├─┬┐]+$/, arr);
   if (pos != 0) {
     date = arr[1];
     is_reading_header = 1;
@@ -43,7 +58,7 @@ BEGIN{
   if ($0 ~ /^[└─┴┘]+$/) {
     print "                        ┌─────────────┐";
     print "┌───────────────────────┤  "  date  " ├───────────────────────┐";
-    print "│            " headers[1] "    └──────┬──────┘      " headers[2] "             │";
+    print "│" lindent(headers[1], 23, 5) "└──────┬──────┘" lindent(headers[2], 23, 5) "│";
     print "├──────────────────────────────┼──────────────────────────────┤";
 
     len = split(content[1], c1, "\n");
@@ -53,7 +68,7 @@ BEGIN{
     }
 
     print "├──────────────────────────────┼──────────────────────────────┤";
-    print "│            " headers[3] "           │             " headers[4] "            │";
+    print "│" lindent(headers[3], 30, 5) "│" lindent(headers[4], 30, 12) "│";
     print "├──────────────────────────────┼──────────────────────────────┤";
 
     len = split(content[3], c3, "\n");

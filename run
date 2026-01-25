@@ -1,0 +1,353 @@
+#!/bin/bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+JDIR="$SCRIPT_DIR/markdown-justifier2"
+WIDTH=80
+URL_MAXLEN=32
+
+declare -A strings=(
+  ["weather_english"]="Weather forecast"  ["weather_swedish"]="Väderrapport"
+  ["by_english"]="By"                     ["by_swedish"]="Av"
+  ["published_english"]="Published"       ["published_swedish"]="Publicerad"
+  ["updated_english"]="Updated"           ["updated_swedish"]="Uppdaterad"
+  ["url_english"]="Article URL"           ["url_swedish"]="Artikel-URL"
+  ["archive_english"]="Archive URL"       ["archive_swedish"]="Arkiv-URL"
+  ["oldnorse_english"]="Old Norse"        ["oldnorse_swedish"]="Fornnordiska"
+  ["swedishlang_english"]="Swedish"       ["swedishlang_swedish"]="Svenska"
+  ["verse_english"]="verse"               ["verse_swedish"]="vers"
+)
+
+usage() {
+  cat <<'EOF'
+Usage: ./run [options] [input.md]
+
+Builds the dot-matrix newspaper from an issue directory, or processes a single
+Markdown file (or stdin). Action flags are combinable, e.g. ./run -jep input.md
+
+Actions:
+  -j, --justify     Run url_shortener + softwrap + justifier on the input.
+                    In directory mode, justifies each article body while the
+                    document is assembled; without it the bodies are
+                    assembled as-is (no URL shortening, softwrap or justify).
+  -e, --escp        Render Markdown to ESC/P bytes (markdown_to_escp.py).
+                    It does its own wrapping, so -j before -e is usually
+                    unnecessary. Warns about characters it cannot represent.
+  -p, --print       Send the result to the first /dev/usb/lp[0-9]+ printer.
+                    If the input has characters that cannot be represented,
+                    asks for confirmation before printing.
+
+Options:
+  -l, --language L  Language for headings/weather: english or swedish.
+  -c, --city C      Weather location for wttr.in (default: auto-detect).
+  -d, --dir D       Input directory (issue number or path). The combined
+                    document is built from its toc.json. Cannot be combined
+                    with an input file.
+  -o, --output F    Write the result to F (default: stdout, unless -p is used).
+  --no-header       Omit the masthead/header from the assembled document.
+  --no-weather      Omit the weather report from the assembled document.
+  --no-poem         Omit the Hávamál poem from the assembled document.
+  -h, --help        Show this help.
+
+With no input file, no -d and no piped stdin, the most recent issue directory
+in the current folder is built automatically.
+EOF
+}
+
+do_justify=0; do_escp=0; do_print=0
+no_header=0; no_weather=0; no_poem=0
+language="english"; city=""; input_dir=""; input_file=""; output=""
+
+set_opt() {  # $1 = option letter, $2 = value
+  case "$1" in
+    l) language="$2" ;; c) city="$2" ;;
+    d) input_dir="$2" ;; o) output="$2" ;;
+  esac
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)    usage; exit 0 ;;
+    --justify)    do_justify=1 ;;
+    --escp)       do_escp=1 ;;
+    --print)      do_print=1 ;;
+    --language)   language="${2:-}";  shift ;;   --language=*) language="${1#*=}" ;;
+    --city)       city="${2:-}";      shift ;;   --city=*)     city="${1#*=}" ;;
+    --dir)        input_dir="${2:-}"; shift ;;   --dir=*)      input_dir="${1#*=}" ;;
+    --output)     output="${2:-}";    shift ;;   --output=*)   output="${1#*=}" ;;
+    --no-header)  no_header=1 ;;
+    --no-weather) no_weather=1 ;;
+    --no-poem)    no_poem=1 ;;
+    --)           shift; break ;;
+    --*)          echo "Unknown option: $1" >&2; exit 1 ;;
+    -*)
+      o="${1#-}"
+      while [[ -n "$o" ]]; do
+        c="${o:0:1}"; o="${o:1}"
+        case "$c" in
+          h) usage; exit 0 ;;
+          j) do_justify=1 ;;
+          e) do_escp=1 ;;
+          p) do_print=1 ;;
+          l|c|d|o)
+            if [[ -n "$o" ]]; then set_opt "$c" "$o"; o=""
+            else set_opt "$c" "${2:-}"; shift; fi ;;
+          *) echo "Unknown option: -$c" >&2; exit 1 ;;
+        esac
+      done ;;
+    *)
+      if [[ -n "$input_file" ]]; then echo "Multiple input files given." >&2; exit 1; fi
+      input_file="$1" ;;
+  esac
+  shift
+done
+
+case "${language,,}" in
+  sv|se|swedish)  language="swedish" ;;
+  en|eng|english) language="english" ;;
+  *) echo "Unsupported language: $language (use english or swedish)." >&2; exit 1 ;;
+esac
+
+if [[ -n "$input_dir" && -n "$input_file" ]]; then
+  echo "Cannot specify both an input directory (-d) and an input file." >&2; exit 1
+fi
+
+get_string() {  # $1 = key, $2 = language
+  local v="${strings[${1}_${2}]:-}"
+  [[ -z "$v" ]] && v="${strings[${1}_english]:-}"
+  printf "%s" "$v"
+}
+
+day_name() {  # $1 = language; weekday name in that language, system default fallback
+  local prefix="" avail day
+  case "$1" in
+    swedish) prefix="sv_SE" ;;
+    english) prefix="en_US" ;;
+  esac
+  if [[ -n "$prefix" ]]; then
+    avail=$(locale -a 2>/dev/null | grep -iE "^${prefix}(\.|\$)" | head -n1 || true)
+    [[ -z "$avail" ]] && avail=$(locale -a 2>/dev/null | grep -iE "^${prefix%%_*}_" | head -n1 || true)
+  fi
+  if [[ -n "${avail:-}" ]]; then day=$(LC_ALL="$avail" date +%A); else day=$(date +%A); fi
+  printf '%s' "${day^}"
+}
+
+# Box-art only needs the ```raw fence so markdown_to_escp.py (-e) leaves it
+# verbatim; without -e the fence markers would just be noise, so emit as-is.
+raw_fence() {
+  if [[ "$do_escp" == 1 ]]; then
+    printf '```raw\n%s\n```\n' "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+make_title() {
+  local t dashes
+  t=$(printf '%s' "$1" | python -c 'import sys; sys.stdout.write(sys.stdin.read().upper())')
+  dashes=$(printf '━%.0s' {1..75})
+  raw_fence "$(printf '━━━ %s %s' "$t" "${dashes:${#t}}")"
+}
+
+print_weather() {  # $1 = directory
+  local weather code="" reply
+  case "$language" in swedish) code="sv" ;; english) code="en" ;; esac
+  make_title "$(get_string weather "$language")"
+  if [[ -f "$1/weather.md" ]]; then
+    weather=$(cat "$1/weather.md")
+  else
+    weather=$("$SCRIPT_DIR/download_weather_report.sh" "$city" "$code")
+    # No cached report in the issue directory; offer to save the freshly
+    # downloaded one so future runs reuse it. Prompt on the terminal only.
+    if [[ -d "$1" && -r /dev/tty ]]; then
+      printf 'No weather report found in %s. Save the downloaded one there? [y/N] ' "$1" >&2
+      read -r reply < /dev/tty || reply=""
+      case "$reply" in
+        y|Y|yes|YES|Yes)
+          printf '%s\n' "$weather" > "$1/weather.md" \
+            && echo "Saved weather report to $1/weather.md" >&2 ;;
+      esac
+    fi
+  fi
+  raw_fence "$weather"
+}
+
+extract_verse() {  # $1 = file, $2 = verse number; prints the verse lines verbatim
+  awk -v n="$2" '
+    $0 == n "." { grab = 1; next }
+    grab && /^[ ]*$/ { exit }
+    grab { print }
+  ' "$1"
+}
+
+print_havamal() {  # $1 = directory; only for numeric issues (verse = number + 1)
+  local dir="$1" base verse vis vse
+  base=$(basename "$dir")
+  [[ "$base" =~ ^[0-9]+$ ]] || return 0
+  verse=$((10#$base + 1))
+  vis=$(extract_verse "$SCRIPT_DIR/havamal_is" "$verse")
+  vse=$(extract_verse "$SCRIPT_DIR/havamal_se" "$verse")
+  [[ -z "$vis" && -z "$vse" ]] && return 0
+  make_title "Hávamál $(get_string verse "$language") $verse"
+  printf '\n### %s\n\n' "$(get_string oldnorse "$language")"
+  raw_fence "$vis"
+  printf '\n### %s\n\n' "$(get_string swedishlang "$language")"
+  raw_fence "$vse"
+  printf '\n\n\n'
+}
+
+justify_md() {  # $1 = input path, $2 = output path
+  local in="$1" out="$2" tmp
+  tmp=$(mktemp -d)
+  python "$JDIR/url_shortener.py" "$in" "$URL_MAXLEN" > "$tmp/s.md"
+  python "$JDIR/softwrap.py"  -w "$WIDTH" "$tmp/s.md" > "$tmp/w.md"
+  python "$JDIR/justifier.py" -w "$WIDTH" "$tmp/w.md" > "$out"
+  if [[ -f "$in.urls" ]]; then printf '\n' >> "$out"; cat "$in.urls" >> "$out"; fi
+  rm -rf "$tmp"
+}
+
+assemble_document() {  # $1 = directory
+  local dir="$1" num lang updated arch f body day
+  num=$(basename "$dir" | grep -oE '[0-9]+' | head -n1 || true); num=${num:-0}
+  # Pad the weekday to 9 display columns in a Unicode-aware way; printf's
+  # %-9s counts bytes, so multibyte names (e.g. "Måndag") would misalign.
+  day=$(day_name "$language" | python -c 'import sys; sys.stdout.write(sys.stdin.read().ljust(10))')
+  if [[ "$no_header" -eq 0 ]]; then
+    raw_fence "$(printf '                         ╔═════════════════════════════╗
+╔════════════════════════╣   The Cyber Space Tribune   ╠═══════════════════════╗
+║ %s %s ╚═════════════════════════════╝                  #%03d ║
+╚══════════════════════════════════════════════════════════════════════════════╝' \
+      "$day" "$(date -u +1%Y-%m-%d)" "$num")"
+    printf '\n'
+  fi
+  if [[ "$no_weather" -eq 0 ]]; then
+    print_weather "$dir"
+    printf '\n'
+  fi
+  if [[ "$no_poem" -eq 0 ]]; then
+    print_havamal "$dir"
+  fi
+
+  jq -c '.[]' "$dir/toc.json" | while read -r d; do
+    make_title "$(echo "$d" | jq -r '.publisher')"
+    lang=$(echo "$d" | jq -r '.language')
+    printf '\n# %s\n' "$(echo "$d" | jq -r '.title')"
+    printf '\n%s: %s. %s: %s' \
+      "$(get_string by "$lang")" "$(echo "$d" | jq -r '.author')" \
+      "$(get_string published "$lang")" "$(echo "$d" | jq -r '.published')"
+    updated=$(echo "$d" | jq -r '.updated // ""')
+    if [[ -n "$updated" ]]; then
+      printf '. %s: %s\n' "$(get_string updated "$lang")" "$updated"
+    else
+      printf '\n'
+    fi
+    printf '[%s](%s)\n' "$(get_string url "$lang")" "$(echo "$d" | jq -r '.url')"
+    arch=$(echo "$d" | jq -r '.archivedurl // ""')
+    if [[ -n "$arch" ]]; then
+      printf '[%s](%s)\n' "$(get_string archive "$lang")" "$arch"
+    fi
+    printf '\n'
+    raw_fence "$(printf '_%.0s' {1..80})"
+    printf '\n'
+    f="$dir/$(echo "$d" | jq -r '.file')"
+    if [[ "$do_justify" == 1 ]]; then
+      body=$(mktemp)
+      justify_md "$f" "$body"
+      cat "$body"; rm -f "$body"
+    else
+      cat "$f"
+    fi
+    printf '\n\n\n\n'
+  done
+}
+
+print_to_printer() {  # $1 = file to print
+  local dev
+  dev=$(ls -1 /dev/usb/ 2>/dev/null | grep -E '^lp[0-9]+$' | sort | head -n1 || true)
+  if [[ -z "$dev" ]]; then
+    echo "No printer found at /dev/usb/lp[0-9]+." >&2; exit 1
+  fi
+  dev="/dev/usb/$dev"
+  echo "Printing to $dev" >&2
+  sudo chmod 666 "$dev"
+  cat "$1" > "$dev"
+}
+
+# ---- Resolve the input and build the initial content ----
+content=$(mktemp)
+trap 'rm -f "$content" "${content}.2"' EXIT
+mode=""
+if [[ -n "$input_dir" ]]; then
+  mode="dir"
+  if [[ "$input_dir" =~ ^[0-9]+$ ]]; then dir=$(printf '%03d' "$input_dir"); else dir="$input_dir"; fi
+elif [[ -n "$input_file" ]]; then
+  mode="file"; cp "$input_file" "$content"
+elif [[ ! -t 0 ]]; then
+  mode="stdin"; cat > "$content"
+else
+  mode="dir"
+  # Highest-sorting directory that actually holds a toc.json (skips helpers
+  # like markdown-justifier and __pycache__, which have none).
+  dir=""
+  while IFS= read -r d; do
+    [[ -f "$d/toc.json" ]] && { dir="$d"; break; }
+  done < <(ls -1d */ 2>/dev/null | sed 's#/##' | sort -r)
+fi
+
+if [[ "$mode" == "dir" ]]; then
+  if [[ -z "${dir:-}" || ! -f "$dir/toc.json" ]]; then
+    echo "No toc.json found in '${dir:-<none>}'." >&2; exit 1
+  fi
+  assemble_document "$dir" > "$content"
+fi
+
+# ---- Apply the requested stages, in order ----
+# In directory mode, justification (when requested) already happened per
+# article during assembly; here we only justify standalone file/stdin input.
+if [[ "$do_justify" == 1 && "$mode" != "dir" ]]; then
+  tmp=$(mktemp -d); cp "$content" "$tmp/in.md"
+  justify_md "$tmp/in.md" "$content"; rm -rf "$tmp"
+fi
+
+# Detect characters markdown_to_escp.py cannot represent (they would print as
+# '?' or raw control codes). Computed on the Markdown before any ESC/P render.
+unsupported=""
+if [[ "$do_escp" == 1 || "$do_print" == 1 ]]; then
+  unsupported=$(python "$SCRIPT_DIR/markdown_to_escp.py" --list-unsupported "$content")
+fi
+if [[ "$do_escp" == 1 && -n "$unsupported" ]]; then
+  {
+    echo "Warning: the input contains characters markdown_to_escp.py cannot represent;"
+    echo "they will print as '?' or raw control codes:"
+    printf '%s\n' "$unsupported" | sed 's/^/  /'
+  } >&2
+fi
+
+if [[ "$do_escp" == 1 ]]; then
+  python "$SCRIPT_DIR/markdown_to_escp.py" -w "$WIDTH" "$content" > "${content}.2"
+  mv "${content}.2" "$content"
+fi
+
+# ---- Emit the result ----
+if [[ "$do_print" == 1 ]]; then
+  if [[ -n "$unsupported" ]]; then
+    n=$(printf '%s\n' "$unsupported" | grep -c .)
+    if [[ -r /dev/tty ]]; then
+      printf '%d unsupported character(s) detected. Continue printing? [y/N] ' "$n" >&2
+      read -r reply < /dev/tty || reply=""
+      case "$reply" in
+        y|Y|yes|YES|Yes) ;;
+        *) echo "Aborted; nothing was printed." >&2; exit 1 ;;
+      esac
+    else
+      echo "Refusing to print $n unsupported character(s) without a terminal to confirm." >&2
+      exit 1
+    fi
+  fi
+  print_to_printer "$content"
+fi
+if [[ -n "$output" ]]; then
+  cp "$content" "$output"
+elif [[ "$do_print" != 1 ]]; then
+  cat "$content"
+fi
