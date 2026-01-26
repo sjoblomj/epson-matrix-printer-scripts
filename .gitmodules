@@ -1,0 +1,3 @@
+[submodule "markdown-justifier"]
+	path = markdown-justifier
+	url = git@github.com:sjoblomj/markdown-justifier.git
