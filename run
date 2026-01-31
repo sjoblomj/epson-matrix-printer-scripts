@@ -22,28 +22,28 @@ usage() {
   cat <<'EOF'
 Usage: ./run [options] [input.md|input_dir]
 
-Builds the dot-matrix newspaper from an issue directory, or processes a single
+Builds the dot-matrix newspaper from an issue directory,  or processes a single
 Markdown file (or stdin). Action flags are combinable, e.g. ./run -jep input.md
 A bare directory argument is equivalent to -d/--dir.
 
 Actions:
-  -j, --justify     Run url_shortener + softwrap + justifier on the input.
-                    In directory mode, justifies each article body while the
-                    document is assembled; without it the bodies are
+  -j, --justify     Run  url_shortener  +  softwrap  +  justifier on the input.
+                    In directory  mode,  justifies  each article body while the
+                    document   is   assembled;   without  it  the  bodies   are
                     assembled as-is (no URL shortening, softwrap or justify).
-  -e, --escp        Render Markdown to ESC/P bytes (markdown_to_escp.py).
-                    It does its own wrapping, so -j before -e is usually
+  -e, --escp        Render   Markdown  to  ESC/P bytes   (markdown_to_escp.py).
+                    It does its own  wrapping,  so  -j  before  -e  is  usually
                     unnecessary. Warns about characters it cannot represent.
-  -p, --print       Send the result to the first /dev/usb/lp[0-9]+ printer.
-                    If the input has characters that cannot be represented,
+  -p, --print       Send the  result  to the first  /dev/usb/lp[0-9]+  printer.
+                    If the  input has  characters  that cannot be  represented,
                     asks for confirmation before printing.
 
 Options:
-  -l, --language L  Language for headings/weather: english or swedish.
+  -l, --language L  Language for headings/weather: English (default) or Swedish
   -c, --city C      Weather location for wttr.in (default: auto-detect).
-  -d, --dir D       Input directory (issue number or path). The combined
-                    document is built from its toc.json. Cannot be combined
-                    with an input file. A bare directory argument (no -d)
+  -d, --dir D       Input  directory  (issue  number  or  path).  The  combined
+                    document  is built from its  toc.json.  Cannot be  combined
+                    with an input  file.  A bare  directory  argument  (no  -d)
                     is treated the same way.
   -o, --output F    Write the result to F (default: stdout, unless -p is used).
   --no-header       Omit the masthead/header from the assembled document.
@@ -51,7 +51,7 @@ Options:
   --no-poem         Omit the Hávamál poem from the assembled document.
   -h, --help        Show this help.
 
-With no input file, no -d and no piped stdin, the most recent issue directory
+With no input file,  no -d and no piped stdin,  the most recent issue directory
 in the current folder is built automatically.
 EOF
 }
