@@ -340,7 +340,7 @@ fi
 # ---- Emit the result ----
 if [[ "$do_print" == 1 ]]; then
   if [[ -n "$unsupported" ]]; then
-    n=$(printf '%s\n' "$unsupported" | grep -c .)
+    n=$(printf '%s\n' "$unsupported" | grep -c '^U+')
     if [[ -r /dev/tty ]]; then
       printf '%d unsupported character(s) detected. Continue printing? [y/N] ' "$n" >&2
       read -r reply < /dev/tty || reply=""

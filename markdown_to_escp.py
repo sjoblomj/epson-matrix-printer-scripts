@@ -76,6 +76,7 @@ NATIONAL_MAP = {
     "\u00a4": b"\x1bR\x05$\x1bR\x00",    # ¤  Sweden
     "\u00e0": b"\x1bR\x01@\x1bR\x00",    # à  France
     "\u00e7": b"\x1bR\x01\\\x1bR\x00",   # ç  France
+    "\u00c7": b"\x1bR\x01\\\x1bR\x00",   # Ç  France (no uppercase; prints as ç)
     "\u00a7": b"\x1bR\x01]\x1bR\x00",    # §  France
     "\u00f9": b"\x1bR\x01|\x1bR\x00",    # ù  France
     "\u00e8": b"\x1bR\x01}\x1bR\x00",    # è  France
@@ -647,41 +648,54 @@ def _wrap_ref_def(label: str, target: str, width: int) -> list[str]:
             for n, c in enumerate(chunks)]
 
 
-def _expose_reference_definitions(md_text: str, width: int = 80) -> str:
+def _expose_reference_definitions_mapped(
+        md_text: str, width: int = 80) -> tuple[str, list[int]]:
     """Make link reference definitions (`[label]: url`) printable.
 
     The Markdown parser consumes these lines without producing any output, so
     the `[text][label]` links in the body would point at nothing on paper.
     Each run of definitions is kept (links still resolve) and followed by a
-    ```raw block that repeats it, which is rendered verbatim."""
+    ```raw block that repeats it, which is rendered verbatim.
+
+    Returns the new text and, for each of its lines, the 0-based number of
+    the input line it came from."""
     out: list[str] = []
-    run: list[str] = []
+    origin: list[int] = []
+    run: list[tuple[str, int]] = []
     fence = ""
     prev_blank = True
 
-    def flush() -> None:
+    def flush(at: int) -> None:
         if run:
-            out.extend(["", "```raw", *run, "```"])
+            out.extend(["", "```raw", *(text for text, _ in run), "```"])
+            origin.extend([at, at, *(src for _, src in run), at])
             run.clear()
 
-    for line in md_text.split("\n"):
+    lines = md_text.split("\n")
+    for n, line in enumerate(lines):
         m = _FENCE_RE.match(line)
         if fence:
             if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence):
                 fence = ""
         elif m:
-            flush()
+            flush(n - 1)
             fence = m.group(1)
         else:
             d = _REF_DEF_RE.match(line)
             if d and (run or prev_blank):
-                run.extend(_wrap_ref_def(d.group(1), d.group(2).rstrip(), width))
+                run.extend((part, n) for part in
+                           _wrap_ref_def(d.group(1), d.group(2).rstrip(), width))
             else:
-                flush()
+                flush(n - 1)
         out.append(line)
+        origin.append(n)
         prev_blank = not line.strip()
-    flush()
-    return "\n".join(out)
+    flush(len(lines) - 1)
+    return "\n".join(out), origin
+
+
+def _expose_reference_definitions(md_text: str, width: int = 80) -> str:
+    return _expose_reference_definitions_mapped(md_text, width)[0]
 
 
 def _is_supported(ch: str) -> bool:
@@ -700,19 +714,68 @@ def _is_supported(ch: str) -> bool:
     return False
 
 
-def unsupported_characters(md_text: str) -> list[tuple[str, int]]:
+@dataclass
+class Unsupported:
+    """An unrepresentable character and the input lines it occurs on."""
+    char: str
+    count: int = 0
+    # (enclosing top-level heading, text of the line)
+    lines: list[tuple[str, str]] = field(default_factory=list)
+
+
+def _printed_text(token: Token) -> list[tuple[int, str]]:
+    """The text a block token gets printed as, as (line offset, text) pairs.
+    The offset is relative to the token's first source line. Mirrors what
+    `Walker` and `_inline_spans` keep."""
+    if token.type == "fence":
+        return [(n + 1, t) for n, t in enumerate(token.content.split("\n"))]
+    if token.type == "code_block":
+        return list(enumerate(token.content.split("\n")))
+    if token.type != "inline":
+        return []
+    parts: list[tuple[int, str]] = []
+    offset = 0
+    for child in token.children or []:
+        if child.type in ("softbreak", "hardbreak"):
+            offset += 1
+        elif child.type in ("text", "code_inline"):
+            parts.append((offset, child.content))
+        elif child.type == "link_open":
+            parts.append((offset, child.meta.get("label") or child.attrGet("href") or ""))
+        elif child.type == "image":
+            parts.append((offset, "".join(
+                c.content for c in (child.children or []) if c.type == "text")))
+    return parts
+
+
+def unsupported_characters(md_text: str) -> list[Unsupported]:
     """Characters in the text that would actually be emitted which the printer
-    mapping cannot represent. Returns (char, count) pairs sorted by codepoint."""
-    md_text = _expose_reference_definitions(md_text.replace("&amp;", "&"))
+    mapping cannot represent, with the lines they occur on. Sorted by
+    codepoint."""
+    source = md_text.split("\n")
+    md_text, origin = _expose_reference_definitions_mapped(
+        md_text.replace("&amp;", "&"))
     md = MarkdownIt("commonmark", {"store_labels": True}).enable("strikethrough")
-    blocks = Walker().walk(md.parse(md_text))
-    counts: Counter = Counter()
-    for block in blocks:
-        for text in [block.first_prefix] + [sp.text for sp in block.spans]:
+    tokens = md.parse(md_text)
+    found: dict[str, Unsupported] = {}
+    heading = ""
+    for i, token in enumerate(tokens):
+        if not token.map:
+            continue
+        if token.type == "inline" and tokens[i - 1].type == "heading_open" \
+                and tokens[i - 1].tag == "h1":
+            heading = " ".join(token.content.split())
+        for offset, text in _printed_text(token):
+            line = origin[min(token.map[0] + offset, len(origin) - 1)]
             for ch in text:
-                if not _is_supported(ch):
-                    counts[ch] += 1
-    return sorted(counts.items(), key=lambda kv: ord(kv[0]))
+                if _is_supported(ch):
+                    continue
+                entry = found.setdefault(ch, Unsupported(ch))
+                entry.count += 1
+                where = (heading, source[line].strip())
+                if where not in entry.lines:
+                    entry.lines.append(where)
+    return sorted(found.values(), key=lambda u: ord(u.char))
 
 
 def render(md_text: str, width: int = 80) -> bytes:
@@ -758,14 +821,18 @@ def main() -> int:
                    help="Printable columns per line (default: 80)")
     p.add_argument("--list-unsupported", action="store_true",
                    help="List characters that cannot be represented and exit "
-                        "(no rendering). One per line: U+XXXX, glyph, name, count.")
+                        "(no rendering). One per line: U+XXXX, glyph, name, count, "
+                        "each followed by indented lines saying where it occurs.")
     args = p.parse_args()
     text = open(args.input, encoding="utf-8").read() if args.input else sys.stdin.read()
     if args.list_unsupported:
-        for ch, n in unsupported_characters(text):
-            glyph = ch if ch.isprintable() else ""
-            name = unicodedata.name(ch, "<unnamed>")
-            print(f"U+{ord(ch):04X}\t{glyph}\t{name}\tx{n}")
+        for u in unsupported_characters(text):
+            glyph = u.char if u.char.isprintable() else ""
+            name = unicodedata.name(u.char, "<unnamed>")
+            print(f"U+{ord(u.char):04X}\t{glyph}\t{name}\tx{u.count}")
+            for heading, content in u.lines:
+                section = f"in \"{heading}\": " if heading else ""
+                print(f"\t{section}{content}")
         return 0
     data = render(text, width=args.width)
     if args.output:
