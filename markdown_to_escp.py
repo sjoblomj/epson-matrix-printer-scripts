@@ -14,6 +14,7 @@ printer device, e.g. `python markdown_to_escp.py file.md > /dev/usb/lp1`.
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import unicodedata
 from collections import Counter
@@ -629,6 +630,60 @@ def _emit_line(buf: bytearray, spans: list[Span], indent: int,
     buf += LF
 
 
+_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_REF_DEF_RE = re.compile(r"^ {0,3}(\[[^\]\\]+\]:)\s*(\S.*)$")
+
+
+def _wrap_ref_def(label: str, target: str, width: int) -> list[str]:
+    """Hard-wrap one `[label]: url` line to `width` columns, indenting the
+    continuation lines so the URL stays aligned under itself."""
+    prefix = label + " "
+    if len(prefix) > width - 20:
+        prefix = ""
+        target = f"{label} {target}"
+    room = width - len(prefix)
+    chunks = [target[i:i + room] for i in range(0, len(target), room)]
+    return [(prefix if n == 0 else " " * len(prefix)) + c
+            for n, c in enumerate(chunks)]
+
+
+def _expose_reference_definitions(md_text: str, width: int = 80) -> str:
+    """Make link reference definitions (`[label]: url`) printable.
+
+    The Markdown parser consumes these lines without producing any output, so
+    the `[text][label]` links in the body would point at nothing on paper.
+    Each run of definitions is kept (links still resolve) and followed by a
+    ```raw block that repeats it, which is rendered verbatim."""
+    out: list[str] = []
+    run: list[str] = []
+    fence = ""
+    prev_blank = True
+
+    def flush() -> None:
+        if run:
+            out.extend(["", "```raw", *run, "```"])
+            run.clear()
+
+    for line in md_text.split("\n"):
+        m = _FENCE_RE.match(line)
+        if fence:
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence):
+                fence = ""
+        elif m:
+            flush()
+            fence = m.group(1)
+        else:
+            d = _REF_DEF_RE.match(line)
+            if d and (run or prev_blank):
+                run.extend(_wrap_ref_def(d.group(1), d.group(2).rstrip(), width))
+            else:
+                flush()
+        out.append(line)
+        prev_blank = not line.strip()
+    flush()
+    return "\n".join(out)
+
+
 def _is_supported(ch: str) -> bool:
     """True if `ch` maps to an intended glyph/byte on the printer. Mirrors the
     branches of `_emit_text`; anything else falls through to a `?` replacement
@@ -648,7 +703,7 @@ def _is_supported(ch: str) -> bool:
 def unsupported_characters(md_text: str) -> list[tuple[str, int]]:
     """Characters in the text that would actually be emitted which the printer
     mapping cannot represent. Returns (char, count) pairs sorted by codepoint."""
-    md_text = md_text.replace("&amp;", "&")
+    md_text = _expose_reference_definitions(md_text.replace("&amp;", "&"))
     md = MarkdownIt("commonmark", {"store_labels": True}).enable("strikethrough")
     blocks = Walker().walk(md.parse(md_text))
     counts: Counter = Counter()
@@ -662,7 +717,7 @@ def unsupported_characters(md_text: str) -> list[tuple[str, int]]:
 
 def render(md_text: str, width: int = 80) -> bytes:
     """Render Markdown source text to a bytes object of ESC/P commands."""
-    md_text = md_text.replace("&amp;", "&")
+    md_text = _expose_reference_definitions(md_text.replace("&amp;", "&"), width)
     md = MarkdownIt("commonmark", {"store_labels": True}).enable("strikethrough")
     tokens = md.parse(md_text)
     blocks = Walker().walk(tokens)
