@@ -40,6 +40,7 @@ CR, LF = b"\r", b"\n"
 # Arrows are not in this table; they are drawn via ESC K bit images.
 _CHAR_TABLE = str.maketrans({
     "\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'",
+    "\u201a": ",", "\u2022": '.',
     "\u2014": "\x85", "\u2013": "\x85",
     "\u253c": "\x80", "\u256c": "\x80",
     "\u2534": "\x81", "\u2569": "\x81",
@@ -98,12 +99,15 @@ NATIONAL_MAP = {
 
 
 def _compile_bitmap(rows: tuple[str, ...]) -> bytes:
-    """Convert an 8-row, 6-column visual pattern to 6 column bytes.
+    """Convert an 8-row visual pattern to column bytes. The pattern is 6
+    columns per character cell it occupies (6 for one cell, 12 for two).
     Rows are top-to-bottom; '#' fires a dot, any other char leaves it blank.
     Bit 7 of each byte is the top pin (row 0); bit 0 is the bottom (row 7)."""
-    cols = bytearray(6)
+    width = len(rows[0])
+    assert width % 6 == 0 and all(len(row) == width for row in rows)
+    cols = bytearray(width)
     for r, row in enumerate(rows):
-        for c in range(6):
+        for c in range(width):
             if c < len(row) and row[c] == "#":
                 cols[c] |= 1 << (7 - r)
     return bytes(cols)
@@ -113,6 +117,8 @@ def _compile_bitmap(rows: tuple[str, ...]) -> bytes:
 # character cell is 6 dots wide, so a 6-column bit image advances the print
 # head by exactly one character position. Column 5 is left blank for spacing.
 # Used for arrows and for accented letters not available in any national set.
+# A glyph that is 12 columns wide occupies two cells, for characters that
+# terminals render double-width (the source text is aligned assuming that).
 BITMAP_GLYPHS = {
     "\u2191": _compile_bitmap((  # up
         "..#...",
@@ -314,13 +320,35 @@ BITMAP_GLYPHS = {
         "#.#.#.",
         "......",
     )),
+    "\u26a1": _compile_bitmap((  # ⚡  high voltage (two cells, as in a terminal)
+        ".....####...",
+        "....####....",
+        "...####.....",
+        "..########..",
+        ".....####...",
+        "....###.....",
+        "...##.......",
+        "..#.........",
+    )),
 }
-BITMAP_HEADER = ESC + b"K\x06\x00"
+
+
+def _bitmap_cells(bitmap: bytes) -> int:
+    """Character cells a bit image glyph advances the print head by."""
+    return len(bitmap) // 6
+
+
+def _bitmap_header(bitmap: bytes) -> bytes:
+    """`ESC K n1 n2`: single-density bit image of len(bitmap) columns."""
+    return ESC + b"K" + len(bitmap).to_bytes(2, "little")
 
 
 def _visible_len(text: str) -> int:
-    """Column advance when printed (each backspace cancels one column)."""
-    return len(text) - 2 * text.count("\x08")
+    """Column advance when printed (each backspace cancels one column,
+    wide bit image glyphs take several)."""
+    extra = sum(_bitmap_cells(BITMAP_GLYPHS[ch]) - 1
+                for ch in text if ch in BITMAP_GLYPHS)
+    return len(text) - 2 * text.count("\x08") + extra
 
 
 def _emit_text(buf: bytearray, text: str) -> int:
@@ -332,8 +360,8 @@ def _emit_text(buf: bytearray, text: str) -> int:
         bitmap = BITMAP_GLYPHS.get(ch)
         national = NATIONAL_MAP.get(ch)
         if bitmap is not None:
-            buf += BITMAP_HEADER + bitmap
-            cols += 1
+            buf += _bitmap_header(bitmap) + bitmap
+            cols += _bitmap_cells(bitmap)
         elif national is not None:
             buf += national
             cols += 1
